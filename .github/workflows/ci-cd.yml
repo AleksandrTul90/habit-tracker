@@ -1,0 +1,148 @@
+name: CI/CD
+
+on:
+  push:
+    branches:
+      - develop
+      - main
+      - "feature/**"
+      - "homework/**"
+  pull_request:
+    branches:
+      - develop
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run flake8
+        run: flake8 .
+
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Create .env for tests
+        run: |
+          cat > .env << 'EOF'
+          SECRET_KEY=ci-test-secret-key-not-for-production
+          DEBUG=True
+          ALLOWED_HOSTS=localhost,127.0.0.1,testserver
+          TELEGRAM_BOT_TOKEN=
+          CELERY_BROKER_URL=redis://localhost:6379/0
+          CELERY_RESULT_BACKEND=redis://localhost:6379/0
+          EOF
+
+      - name: Run tests
+        run: coverage run --source='habits,users' manage.py test
+
+      - name: Coverage report
+        run: coverage report -m
+
+  build:
+    name: Build Docker images
+    runs-on: ubuntu-latest
+    needs: [lint, test]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build application image
+        run: docker build -t habit-tracker:ci .
+
+      - name: Validate docker compose config
+        run: |
+          cat > .env << 'EOF'
+          SECRET_KEY=ci-compose-secret
+          DEBUG=False
+          ALLOWED_HOSTS=localhost
+          POSTGRES_DB=habits_db
+          POSTGRES_USER=habits_user
+          POSTGRES_PASSWORD=habits_password
+          TELEGRAM_BOT_TOKEN=
+          EOF
+          docker compose config
+
+  deploy:
+    name: Deploy to server
+    runs-on: ubuntu-latest
+    needs: [build]
+    if: github.ref == 'refs/heads/develop' && github.event_name == 'push'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "${{ secrets.SERVER_PORT || 22 }}" -H "${{ secrets.SERVER_HOST }}" >> ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy_key -p "${{ secrets.SERVER_PORT || 22 }}" \
+            "${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }}" \
+            "mkdir -p '${{ secrets.SERVER_DEPLOY_PATH }}'"
+
+      - name: Sync project to server
+        run: |
+          rsync -avz --delete \
+            -e "ssh -i ~/.ssh/deploy_key -p ${{ secrets.SERVER_PORT || 22 }} -o StrictHostKeyChecking=yes" \
+            --exclude '.git' \
+            --exclude 'venv' \
+            --exclude '.venv' \
+            --exclude '__pycache__' \
+            --exclude '*.pyc' \
+            --exclude '.env' \
+            --exclude 'db.sqlite3' \
+            --exclude '.coverage' \
+            --exclude 'htmlcov' \
+            --exclude 'logs' \
+            ./ "${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }}:${{ secrets.SERVER_DEPLOY_PATH }}/"
+
+      - name: Run docker compose on server
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          port: ${{ secrets.SERVER_PORT || 22 }}
+          script: |
+            set -e
+            cd "${{ secrets.SERVER_DEPLOY_PATH }}"
+            if [ ! -f .env ]; then
+              echo "ERROR: create .env on the server (copy from .env.template) before first deploy"
+              exit 1
+            fi
+            chmod +x entrypoint.sh
+            docker compose down --remove-orphans || true
+            docker compose up -d --build
+            docker compose ps
